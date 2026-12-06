@@ -1,5 +1,5 @@
 
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 export async function POST(request: Request) {
   try {
@@ -24,11 +24,11 @@ export async function POST(request: Request) {
     const ai = new GoogleGenAI({ apiKey });
 
     const response = await ai.models.generateContent({
-     model: "gemini-4-argon",
+      model: "gemini-4-argon",
       contents: message.trim(),
       config: {
         thinkingConfig: {
-          thinkingLevel: "low",
+          thinkingLevel: ThinkingLevel.LOW,
         },
       },
     });
