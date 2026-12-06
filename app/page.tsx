@@ -1,7 +1,11 @@
 
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 type Message = {
   role: "user" | "assistant";
@@ -9,7 +13,7 @@ type Message = {
 };
 
 type Chat = {
-  id: number;
+  id: string;
   title: string;
   messages: Message[];
 };
@@ -35,9 +39,11 @@ function OneAILogo({ large = false }: { large?: boolean }) {
 }
 
 export default function Home() {
+  const supabase = useMemo(() => createClient(), []);
+  const router = useRouter();
+
   const [chats, setChats] = useState<Chat[]>([]);
-  const [activeChat, setActiveChat] = useState<number | null>(null);
-  const [nextId, setNextId] = useState(1);
+  const [activeChat, setActiveChat] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -46,6 +52,10 @@ export default function Home() {
   const [search, setSearch] = useState("");
   const [selectedTools, setSelectedTools] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [userEmail, setUserEmail] = useState("");
+  const [userId, setUserId] = useState<string | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -53,6 +63,65 @@ export default function Home() {
   const currentChat = chats.find((chat) => chat.id === activeChat);
   const messages = currentChat?.messages || [];
 
+  // LOAD USER AND CHAT HISTORY
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadHistory() {
+      try {
+        const {
+          data: { user },
+          error: authError,
+        } = await supabase.auth.getUser();
+
+        if (authError || !user) {
+          router.replace("/login");
+          return;
+        }
+
+        if (cancelled) return;
+
+        setUserId(user.id);
+        setUserEmail(user.email || "");
+
+        const { data, error: dbError } = await supabase
+          .from("chats")
+          .select("id, title, messages")
+          .eq("user_id", user.id)
+          .order("updated_at", { ascending: false });
+
+        if (dbError) throw dbError;
+
+        if (cancelled) return;
+
+        setChats(
+          (data || []).map((chat) => ({
+            id: chat.id,
+            title: chat.title,
+            messages: Array.isArray(chat.messages)
+              ? (chat.messages as Message[])
+              : [],
+          }))
+        );
+
+        setHistoryLoaded(true);
+      } catch (err) {
+        console.error("History loading error:", err);
+        if (!cancelled) {
+          setError("Chatgeschiedenis kon niet geladen worden.");
+          setHistoryLoaded(true);
+        }
+      }
+    }
+
+    loadHistory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase, router]);
+
+  // AUTO SCROLL
   useEffect(() => {
     bottomRef.current?.scrollIntoView({
       behavior: "smooth",
@@ -60,16 +129,30 @@ export default function Home() {
     });
   }, [messages, loading]);
 
+  // SAVE CHAT TO SUPABASE
+  async function saveChat(chat: Chat) {
+    if (!userId) return;
+
+    const { error } = await supabase.from("chats").upsert(
+      {
+        id: chat.id,
+        user_id: userId,
+        title: chat.title,
+        messages: chat.messages,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "id" }
+    );
+
+    if (error) {
+      console.error("Chat save error:", error);
+      throw error;
+    }
+  }
+
+  // NEW CHAT
   function newChat() {
-    const id = nextId;
-
-    setChats((old) => [
-      { id, title: "New chat", messages: [] },
-      ...old,
-    ]);
-
-    setActiveChat(id);
-    setNextId((old) => old + 1);
+    setActiveChat(null);
     setPrompt("");
     setFiles([]);
     setSelectedTools([]);
@@ -77,6 +160,103 @@ export default function Home() {
     setSidebarOpen(false);
   }
 
+  // OPEN CHAT
+  function openChat(id: string) {
+    setActiveChat(id);
+    setPrompt("");
+    setError("");
+    setSidebarOpen(false);
+  }
+
+  // DELETE CHAT
+  async function deleteChat(id: string) {
+    const confirmed = window.confirm(
+      "Weet je zeker dat je deze chat wilt verwijderen?"
+    );
+
+    if (!confirmed) return;
+
+    const { error } = await supabase
+      .from("chats")
+      .delete()
+      .eq("id", id);
+
+    if (error) {
+      setError("Chat verwijderen is mislukt.");
+      return;
+    }
+
+    setChats((old) => old.filter((chat) => chat.id !== id));
+
+    if (activeChat === id) {
+      setActiveChat(null);
+    }
+  }
+
+  // RENAME CHAT
+  async function renameChat(chat: Chat) {
+    const newTitle = window.prompt(
+      "Nieuwe naam voor deze chat:",
+      chat.title
+    );
+
+    if (!newTitle?.trim()) return;
+
+    const updated = {
+      ...chat,
+      title: newTitle.trim(),
+    };
+
+    setChats((old) =>
+      old.map((item) =>
+        item.id === chat.id ? updated : item
+      )
+    );
+
+    try {
+      await saveChat(updated);
+    } catch {
+      setError("Chat hernoemen is mislukt.");
+    }
+  }
+
+  // DELETE ALL HISTORY
+  async function clearHistory() {
+    const confirmed = window.confirm(
+      "Wil je echt al je gesprekken permanent verwijderen?"
+    );
+
+    if (!confirmed || !userId) return;
+
+    const { error } = await supabase
+      .from("chats")
+      .delete()
+      .eq("user_id", userId);
+
+    if (error) {
+      setError("Geschiedenis verwijderen is mislukt.");
+      return;
+    }
+
+    setChats([]);
+    setActiveChat(null);
+    setSettingsOpen(false);
+  }
+
+  // SIGN OUT
+  async function signOut() {
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      setError("Uitloggen is mislukt.");
+      return;
+    }
+
+    router.replace("/login");
+    router.refresh();
+  }
+
+  // TOGGLE AI TOOLS
   function toggleTool(name: string) {
     setSelectedTools((old) =>
       old.includes(name)
@@ -85,80 +265,90 @@ export default function Home() {
     );
   }
 
+  // SEND MESSAGE
   async function sendMessage() {
     const userText = prompt.trim();
-    if (!userText || loading) return;
 
-    let chatId = activeChat;
+    if (!userText || loading || !userId) return;
 
-    if (!chatId) {
-      chatId = nextId;
-      setNextId((old) => old + 1);
-      setActiveChat(chatId);
+    const currentId = activeChat || crypto.randomUUID();
 
-      setChats((old) => [
-        {
-          id: chatId!,
-          title: userText.slice(0, 35),
-          messages: [],
-        },
-        ...old,
-      ]);
-    }
-
-    const currentId = chatId;
-
-    setChats((old) =>
-      old.map((chat) =>
-        chat.id === currentId
-          ? {
-              ...chat,
-              title:
-                chat.messages.length === 0
-                  ? userText.slice(0, 35)
-                  : chat.title,
-              messages: [
-                ...chat.messages,
-                { role: "user", text: userText },
-              ],
-            }
-          : chat
-      )
+    const previousChat = chats.find(
+      (chat) => chat.id === currentId
     );
+
+    const newMessages: Message[] = [
+      ...(previousChat?.messages || []),
+      { role: "user", text: userText },
+    ];
+
+    const title =
+      previousChat?.messages.length
+        ? previousChat.title
+        : userText.slice(0, 35);
+
+    const updatedChat: Chat = {
+      id: currentId,
+      title,
+      messages: newMessages,
+    };
+
+    setActiveChat(currentId);
+
+    setChats((old) => {
+      const exists = old.some((chat) => chat.id === currentId);
+
+      if (exists) {
+        return old.map((chat) =>
+          chat.id === currentId ? updatedChat : chat
+        );
+      }
+
+      return [updatedChat, ...old];
+    });
 
     setPrompt("");
     setError("");
     setLoading(true);
 
     try {
+      await saveChat(updatedChat);
+
       const response = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: userText }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: userText,
+        }),
       });
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.error || "OneAI kon niet antwoorden.");
+        throw new Error(
+          data.error || "OneAI kon niet antwoorden."
+        );
       }
+
+      const assistantMessage: Message = {
+        role: "assistant",
+        text: data.reply || "Geen antwoord ontvangen.",
+      };
+
+      const finalChat: Chat = {
+        ...updatedChat,
+        messages: [...newMessages, assistantMessage],
+      };
 
       setChats((old) =>
         old.map((chat) =>
-          chat.id === currentId
-            ? {
-                ...chat,
-                messages: [
-                  ...chat.messages,
-                  {
-                    role: "assistant",
-                    text: data.reply || "Geen antwoord ontvangen.",
-                  },
-                ],
-              }
-            : chat
+          chat.id === currentId ? finalChat : chat
         )
       );
+
+      await saveChat(finalChat);
     } catch (err) {
       setError(
         err instanceof Error
@@ -175,27 +365,48 @@ export default function Home() {
     chat.title.toLowerCase().includes(search.toLowerCase())
   );
 
+  if (!historyLoaded) {
+    return (
+      <main className="flex h-screen items-center justify-center bg-[#08070e] text-white">
+        <div className="text-center">
+          <OneAILogo large />
+          <p className="mt-6 text-sm text-violet-200">
+            Loading OneAI...
+          </p>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="flex h-screen overflow-hidden bg-[#08070e] text-white">
       <style jsx global>{`
-        * { box-sizing: border-box; }
-        body { margin: 0; background: #08070e; }
-        button { cursor: pointer; }
+        * {
+          box-sizing: border-box;
+        }
 
-        /* ANIMATED ONEAI LOGO */
+        body {
+          margin: 0;
+          background: #08070e;
+        }
+
+        button {
+          cursor: pointer;
+        }
+
         .logo-orb {
           position: relative;
           width: 42px;
           height: 42px;
           flex-shrink: 0;
-          filter: drop-shadow(0 0 9px rgba(139,92,246,.55));
+          filter: drop-shadow(0 0 9px rgba(139, 92, 246, 0.55));
         }
 
         .logo-large {
           width: 115px;
           height: 115px;
           margin: 0 auto;
-          filter: drop-shadow(0 0 24px rgba(139,92,246,.65));
+          filter: drop-shadow(0 0 24px rgba(139, 92, 246, 0.65));
         }
 
         .orbit {
@@ -211,7 +422,7 @@ export default function Home() {
           border-bottom-color: #8b5cf6;
           transform: rotate(35deg) scaleX(1.35);
           animation: orbitOne 4s linear infinite;
-          box-shadow: 0 0 9px rgba(192,132,252,.6);
+          box-shadow: 0 0 9px rgba(192, 132, 252, 0.6);
         }
 
         .orbit-two {
@@ -219,7 +430,7 @@ export default function Home() {
           border-right-color: #22d3ee;
           transform: rotate(-35deg) scaleX(1.35);
           animation: orbitTwo 3.5s linear infinite;
-          box-shadow: 0 0 9px rgba(56,189,248,.5);
+          box-shadow: 0 0 9px rgba(56, 189, 248, 0.5);
         }
 
         .orbit-three {
@@ -234,97 +445,107 @@ export default function Home() {
           position: absolute;
           inset: 39%;
           border-radius: 50%;
-          background: radial-gradient(circle at 30% 25%, #fff, #c084fc 35%, #6366f1 70%, #111);
-          box-shadow: 0 0 12px #a78bfa, 0 0 28px rgba(59,130,246,.7);
+          background: radial-gradient(
+            circle at 30% 25%,
+            #fff,
+            #c084fc 35%,
+            #6366f1 70%,
+            #111
+          );
+          box-shadow: 0 0 12px #a78bfa, 0 0 28px rgba(59, 130, 246, 0.7);
           animation: corePulse 2.5s ease-in-out infinite;
         }
 
         @keyframes orbitOne {
-          from { transform: rotate(35deg) scaleX(1.35); }
-          to { transform: rotate(395deg) scaleX(1.35); }
+          from {
+            transform: rotate(35deg) scaleX(1.35);
+          }
+          to {
+            transform: rotate(395deg) scaleX(1.35);
+          }
         }
 
         @keyframes orbitTwo {
-          from { transform: rotate(-35deg) scaleX(1.35); }
-          to { transform: rotate(-395deg) scaleX(1.35); }
+          from {
+            transform: rotate(-35deg) scaleX(1.35);
+          }
+          to {
+            transform: rotate(-395deg) scaleX(1.35);
+          }
         }
 
         @keyframes orbitThree {
-          from { transform: rotate(90deg) scaleX(1.5); }
-          to { transform: rotate(450deg) scaleX(1.5); }
+          from {
+            transform: rotate(90deg) scaleX(1.5);
+          }
+          to {
+            transform: rotate(450deg) scaleX(1.5);
+          }
         }
 
         @keyframes corePulse {
-          0%,100% { transform: scale(.85); opacity: .8; }
-          50% { transform: scale(1.15); opacity: 1; }
+          0%,
+          100% {
+            transform: scale(0.85);
+            opacity: 0.8;
+          }
+          50% {
+            transform: scale(1.15);
+            opacity: 1;
+          }
         }
 
-        /* LIQUID GLASS */
         .glass {
           background:
-            radial-gradient(ellipse at 15% 0%, rgba(255,255,255,.13), transparent 45%),
-            linear-gradient(145deg, rgba(255,255,255,.105), rgba(255,255,255,.025) 55%, rgba(139,92,246,.08));
+            radial-gradient(
+              ellipse at 15% 0%,
+              rgba(255, 255, 255, 0.13),
+              transparent 45%
+            ),
+            linear-gradient(
+              145deg,
+              rgba(255, 255, 255, 0.105),
+              rgba(255, 255, 255, 0.025) 55%,
+              rgba(139, 92, 246, 0.08)
+            );
           backdrop-filter: blur(35px) saturate(180%);
           -webkit-backdrop-filter: blur(35px) saturate(180%);
-          border: 1px solid rgba(255,255,255,.16);
+          border: 1px solid rgba(255, 255, 255, 0.16);
           box-shadow:
-            inset 0 1px 2px rgba(255,255,255,.22),
-            inset 0 -12px 25px rgba(0,0,0,.15),
-            0 20px 55px rgba(0,0,0,.25);
+            inset 0 1px 2px rgba(255, 255, 255, 0.22),
+            0 20px 55px rgba(0, 0, 0, 0.25);
         }
 
         .glass-composer {
           position: relative;
           background:
-            radial-gradient(ellipse at 50% -20%, rgba(255,255,255,.18), transparent 60%),
-            linear-gradient(145deg, rgba(255,255,255,.13), rgba(255,255,255,.035) 55%, rgba(139,92,246,.09));
+            radial-gradient(
+              ellipse at 50% -20%,
+              rgba(255, 255, 255, 0.18),
+              transparent 60%
+            ),
+            linear-gradient(
+              145deg,
+              rgba(255, 255, 255, 0.13),
+              rgba(255, 255, 255, 0.035) 55%,
+              rgba(139, 92, 246, 0.09)
+            );
           backdrop-filter: blur(45px) saturate(200%);
           -webkit-backdrop-filter: blur(45px) saturate(200%);
-          border: 1px solid rgba(255,255,255,.2);
+          border: 1px solid rgba(255, 255, 255, 0.2);
           border-radius: 27px;
           box-shadow:
-            inset 0 2px 3px rgba(255,255,255,.25),
-            inset 0 -12px 24px rgba(0,0,0,.15),
-            0 0 30px rgba(139,92,246,.12),
-            0 20px 60px rgba(0,0,0,.35);
-          transition: .3s ease;
+            inset 0 2px 3px rgba(255, 255, 255, 0.25),
+            0 0 30px rgba(139, 92, 246, 0.12),
+            0 20px 60px rgba(0, 0, 0, 0.35);
+          transition: 0.3s ease;
         }
 
         .glass-composer:focus-within {
-          border-color: rgba(192,132,252,.55);
+          border-color: rgba(192, 132, 252, 0.55);
           box-shadow:
-            inset 0 2px 3px rgba(255,255,255,.28),
-            0 0 35px rgba(139,92,246,.22),
-            0 20px 60px rgba(0,0,0,.35);
-        }
-
-        .glass-composer::before {
-          content: "";
-          position: absolute;
-          pointer-events: none;
-          top: 1px;
-          left: 8%;
-          right: 8%;
-          height: 35%;
-          border-top: 1px solid rgba(255,255,255,.3);
-          border-radius: 50%;
-          filter: blur(2px);
-        }
-
-        /* NEON LIGHTS */
-        .neon-line {
-          position: absolute;
-          height: 2px;
-          width: 45%;
-          background: linear-gradient(90deg, transparent, #a855f7, #38bdf8, transparent);
-          filter: blur(2px);
-          opacity: .65;
-          animation: neonMove 9s ease-in-out infinite alternate;
-        }
-
-        @keyframes neonMove {
-          from { transform: translateX(-20%) rotate(-8deg); opacity: .25; }
-          to { transform: translateX(100%) rotate(8deg); opacity: .8; }
+            0 0 35px rgba(139, 92, 246, 0.22),
+            0 20px 60px rgba(0, 0, 0, 0.35);
         }
 
         .ambient {
@@ -332,75 +553,226 @@ export default function Home() {
         }
 
         @keyframes ambientPulse {
-          from { opacity: .25; transform: scale(.9); }
-          to { opacity: .6; transform: scale(1.15); }
+          from {
+            opacity: 0.25;
+            transform: scale(0.9);
+          }
+          to {
+            opacity: 0.6;
+            transform: scale(1.15);
+          }
         }
 
-        /* SIDEBAR */
         .sidebar {
-          background: rgba(14,13,21,.94);
-          border-right: 1px solid rgba(255,255,255,.08);
+          background: rgba(14, 13, 21, 0.94);
+          border-right: 1px solid rgba(255, 255, 255, 0.08);
         }
 
-        .side-button, .chat-item {
-          transition: background .2s ease;
+        .side-button,
+        .chat-item {
+          transition: background 0.2s ease;
         }
 
-        .side-button:hover, .chat-item:hover {
-          background: rgba(255,255,255,.075);
+        .side-button:hover,
+        .chat-item:hover {
+          background: rgba(255, 255, 255, 0.075);
         }
 
         .chat-item.active {
-          background: rgba(167,139,250,.15);
-          border: 1px solid rgba(167,139,250,.17);
+          background: rgba(167, 139, 250, 0.15);
+          border: 1px solid rgba(167, 139, 250, 0.17);
         }
 
-        /* TOOL MENU */
         .glass-menu {
-          background: rgba(29,26,41,.97);
-          border: 1px solid rgba(255,255,255,.15);
-          box-shadow: 0 20px 60px rgba(0,0,0,.55);
+          background: rgba(29, 26, 41, 0.97);
+          border: 1px solid rgba(255, 255, 255, 0.15);
+          box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
           backdrop-filter: blur(30px);
-          animation: menuIn .2s ease;
+          animation: menuIn 0.2s ease;
         }
 
         @keyframes menuIn {
-          from { opacity: 0; transform: translateY(8px) scale(.97); }
-          to { opacity: 1; transform: translateY(0) scale(1); }
+          from {
+            opacity: 0;
+            transform: translateY(8px) scale(0.97);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+          }
         }
 
         .tool-option {
-          background: rgba(255,255,255,.04);
-          border: 1px solid rgba(255,255,255,.08);
-          transition: .2s ease;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          transition: 0.2s ease;
         }
 
-        .tool-option:hover, .tool-option.chosen {
-          background: rgba(139,92,246,.18);
-          border-color: rgba(192,132,252,.45);
+        .tool-option:hover,
+        .tool-option.chosen {
+          background: rgba(139, 92, 246, 0.18);
+          border-color: rgba(192, 132, 252, 0.45);
         }
 
         .send-button {
-          background: linear-gradient(135deg,#a855f7,#6366f1,#0ea5e9);
-          box-shadow: 0 0 18px rgba(139,92,246,.3);
-          transition: .2s ease;
+          background: linear-gradient(135deg, #a855f7, #6366f1, #0ea5e9);
+          box-shadow: 0 0 18px rgba(139, 92, 246, 0.3);
+          transition: 0.2s ease;
         }
 
         .send-button:hover {
           transform: scale(1.08);
-          box-shadow: 0 0 28px rgba(139,92,246,.6);
+          box-shadow: 0 0 28px rgba(139, 92, 246, 0.6);
         }
 
         .message-user {
-          background: rgba(139,92,246,.15);
-          border: 1px solid rgba(167,139,250,.16);
+          background: rgba(139, 92, 246, 0.15);
+          border: 1px solid rgba(167, 139, 250, 0.16);
           border-radius: 22px;
         }
 
-        .scrollbar::-webkit-scrollbar { width: 6px; }
+        /* MARKDOWN STYLING */
+        .markdown-content {
+          color: rgba(255, 255, 255, 0.88);
+          line-height: 1.8;
+          overflow-wrap: anywhere;
+          min-width: 0;
+        }
+
+        .markdown-content h1 {
+          font-size: 1.8rem;
+          font-weight: 700;
+          margin: 24px 0 12px;
+          color: white;
+        }
+
+        .markdown-content h2 {
+          font-size: 1.45rem;
+          font-weight: 700;
+          margin: 22px 0 10px;
+          color: white;
+        }
+
+        .markdown-content h3 {
+          font-size: 1.2rem;
+          font-weight: 650;
+          margin: 18px 0 8px;
+          color: white;
+        }
+
+        .markdown-content p {
+          margin: 10px 0;
+        }
+
+        .markdown-content strong {
+          color: white;
+          font-weight: 700;
+        }
+
+        .markdown-content em {
+          color: #ddd6fe;
+        }
+
+        .markdown-content ul {
+          list-style: disc;
+          padding-left: 25px;
+          margin: 12px 0;
+        }
+
+        .markdown-content ol {
+          list-style: decimal;
+          padding-left: 25px;
+          margin: 12px 0;
+        }
+
+        .markdown-content li {
+          margin: 5px 0;
+          padding-left: 3px;
+        }
+
+        .markdown-content blockquote {
+          border-left: 3px solid #a78bfa;
+          padding-left: 15px;
+          color: #c4b5fd;
+          margin: 15px 0;
+        }
+
+        .markdown-content pre {
+          background: #11101b;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          border-radius: 12px;
+          padding: 16px;
+          overflow-x: auto;
+          margin: 14px 0;
+          max-width: 100%;
+        }
+
+        .markdown-content code {
+          background: rgba(167, 139, 250, 0.15);
+          color: #d8b4fe;
+          padding: 2px 5px;
+          border-radius: 5px;
+          font-size: 0.9em;
+        }
+
+        .markdown-content pre code {
+          background: transparent;
+          padding: 0;
+          color: #e9d5ff;
+        }
+
+        .markdown-content a {
+          color: #a78bfa;
+          text-decoration: underline;
+        }
+
+        .markdown-content hr {
+          border-color: rgba(255, 255, 255, 0.15);
+          margin: 20px 0;
+        }
+
+        .markdown-content table {
+          width: 100%;
+          border-collapse: collapse;
+          margin: 15px 0;
+          display: block;
+          overflow-x: auto;
+        }
+
+        .markdown-content th,
+        .markdown-content td {
+          border: 1px solid rgba(255, 255, 255, 0.15);
+          padding: 9px;
+          text-align: left;
+        }
+
+        .markdown-content th {
+          background: rgba(167, 139, 250, 0.12);
+          color: white;
+        }
+
+        .scrollbar::-webkit-scrollbar {
+          width: 6px;
+        }
+
         .scrollbar::-webkit-scrollbar-thumb {
-          background: rgba(255,255,255,.15);
+          background: rgba(255, 255, 255, 0.15);
           border-radius: 10px;
+        }
+
+        .modal-backdrop {
+          background: rgba(0, 0, 0, 0.7);
+          backdrop-filter: blur(12px);
+        }
+
+        .modal-card {
+          background: linear-gradient(
+            145deg,
+            rgba(35, 30, 51, 0.98),
+            rgba(15, 14, 24, 0.98)
+          );
+          border: 1px solid rgba(255, 255, 255, 0.13);
+          box-shadow: 0 25px 100px rgba(0, 0, 0, 0.6);
         }
 
         @media (max-width: 700px) {
@@ -410,29 +782,36 @@ export default function Home() {
             z-index: 50;
             width: 275px;
             transform: translateX(-100%);
-            transition: transform .25s ease;
+            transition: transform 0.25s ease;
           }
-          .sidebar.open { transform: translateX(0); }
+
+          .sidebar.open {
+            transform: translateX(0);
+          }
         }
 
         @media (prefers-reduced-motion: reduce) {
-          .orbit, .orb-core, .ambient, .neon-line {
+          .orbit,
+          .orb-core,
+          .ambient {
             animation: none !important;
           }
         }
       `}</style>
 
-      {/* BACKGROUND EFFECTS */}
+      {/* BACKGROUND */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="ambient absolute -left-40 -top-40 h-[500px] w-[500px] rounded-full bg-purple-700/25 blur-[150px]" />
         <div className="ambient absolute -right-40 top-[25%] h-[500px] w-[500px] rounded-full bg-blue-600/20 blur-[150px]" />
         <div className="ambient absolute bottom-[-250px] left-[35%] h-[450px] w-[600px] rounded-full bg-fuchsia-700/15 blur-[150px]" />
-        <div className="neon-line left-0 top-[30%]" />
-        <div className="neon-line bottom-[20%] right-0" />
       </div>
 
       {/* SIDEBAR */}
-      <aside className={`sidebar flex w-[260px] shrink-0 flex-col p-3 ${sidebarOpen ? "open" : ""}`}>
+      <aside
+        className={`sidebar flex w-[260px] shrink-0 flex-col p-3 ${
+          sidebarOpen ? "open" : ""
+        }`}
+      >
         <div className="mb-6 flex items-center gap-3 px-2 py-2">
           <OneAILogo />
           <div>
@@ -443,10 +822,18 @@ export default function Home() {
               DREAM · ASK · CREATE
             </div>
           </div>
-          <button onClick={() => setSidebarOpen(false)} className="ml-auto text-white/50 sm:hidden">✕</button>
+          <button
+            onClick={() => setSidebarOpen(false)}
+            className="ml-auto text-white/50 sm:hidden"
+          >
+            ✕
+          </button>
         </div>
 
-        <button onClick={newChat} className="side-button mb-3 flex items-center gap-3 rounded-xl px-3 py-3 text-left text-sm">
+        <button
+          onClick={newChat}
+          className="side-button mb-3 flex items-center gap-3 rounded-xl px-3 py-3 text-left text-sm"
+        >
           <span className="text-xl text-violet-300">＋</span>
           New chat
         </button>
@@ -462,40 +849,73 @@ export default function Home() {
         </div>
 
         <div className="mb-2 px-3 text-[10px] font-semibold tracking-[.2em] text-white/35">
-          RECENT CHATS
+          CHAT HISTORY
         </div>
 
         <div className="scrollbar flex-1 space-y-1 overflow-y-auto">
           {filteredChats.map((chat) => (
-            <button
+            <div
               key={chat.id}
-              onClick={() => {
-                setActiveChat(chat.id);
-                setSidebarOpen(false);
-                setError("");
-              }}
-              className={`chat-item flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-sm ${
+              className={`chat-item group flex items-center rounded-xl ${
                 activeChat === chat.id ? "active" : "text-white/65"
               }`}
             >
-              <span className="text-white/40">◷</span>
-              <span className="truncate">{chat.title}</span>
-            </button>
+              <button
+                onClick={() => openChat(chat.id)}
+                className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-left text-sm"
+              >
+                <span className="text-white/40">◷</span>
+                <span className="truncate">{chat.title}</span>
+              </button>
+
+              <div className="flex pr-2 opacity-0 transition group-hover:opacity-100">
+                <button
+                  title="Rename chat"
+                  onClick={() => renameChat(chat)}
+                  className="rounded-lg p-2 text-xs text-white/50 hover:bg-white/10 hover:text-white"
+                >
+                  ✎
+                </button>
+                <button
+                  title="Delete chat"
+                  onClick={() => deleteChat(chat.id)}
+                  className="rounded-lg p-2 text-xs text-red-300/60 hover:bg-red-400/10 hover:text-red-300"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
           ))}
+
           {filteredChats.length === 0 && (
-            <p className="px-3 py-4 text-xs text-white/30">No chats found</p>
+            <p className="px-3 py-4 text-xs text-white/30">
+              {search ? "No chats found" : "Your chats will appear here"}
+            </p>
           )}
         </div>
 
+        {/* SIDEBAR FOOTER */}
         <div className="border-t border-white/[.08] pt-3">
-          <button className="side-button flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm text-white/65">
-            <span>⚙</span> Settings
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="side-button flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm text-white/65"
+          >
+            <span>⚙</span>
+            Settings
           </button>
-          <button className="side-button mt-1 flex w-full items-center gap-3 rounded-xl px-3 py-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-violet-400 to-blue-500 font-semibold">M</div>
-            <div className="text-left">
+
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="side-button mt-1 flex w-full items-center gap-3 rounded-xl px-3 py-3"
+          >
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-violet-400 to-blue-500 font-semibold">
+              {userEmail.charAt(0).toUpperCase() || "M"}
+            </div>
+            <div className="min-w-0 text-left">
               <div className="text-sm">My account</div>
-              <div className="text-[10px] text-white/35">Personal workspace</div>
+              <div className="max-w-[145px] truncate text-[10px] text-white/35">
+                {userEmail}
+              </div>
             </div>
             <span className="ml-auto text-white/35">•••</span>
           </button>
@@ -528,29 +948,34 @@ export default function Home() {
               AI Workspace
             </span>
           </div>
+
           <div className="flex items-center gap-2 text-xs text-white/45">
             <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_9px_#34d399]" />
             Online
           </div>
         </header>
 
-        {/* CHAT MESSAGES */}
+        {/* MESSAGES */}
         <div className="scrollbar flex-1 overflow-y-auto px-4">
           {messages.length === 0 ? (
             <div className="flex min-h-full flex-col items-center justify-center pb-10 text-center">
               <OneAILogo large />
 
               <h1 className="mt-6 text-5xl font-semibold tracking-tight sm:text-6xl">
-                One<span className="bg-gradient-to-r from-violet-300 via-purple-400 to-blue-400 bg-clip-text text-transparent">AI</span>
+                One
+                <span className="bg-gradient-to-r from-violet-300 via-purple-400 to-blue-400 bg-clip-text text-transparent">
+                  AI
+                </span>
               </h1>
 
               <p className="mt-3 text-xs tracking-[.45em] text-white/50">
-                D R E A M&nbsp; · &nbsp;A S K&nbsp; · &nbsp;C R E A T E
+                D R E A M · A S K · C R E A T E
               </p>
 
               <h2 className="mt-16 text-2xl font-medium sm:text-3xl">
                 What’s on your mind?
               </h2>
+
               <p className="mt-3 text-sm text-white/40">
                 Your personal AI workspace. Ask anything.
               </p>
@@ -561,7 +986,9 @@ export default function Home() {
                 <div
                   key={index}
                   className={`mb-8 flex gap-4 ${
-                    message.role === "user" ? "justify-end" : "justify-start"
+                    message.role === "user"
+                      ? "justify-end"
+                      : "justify-start"
                   }`}
                 >
                   {message.role === "assistant" && (
@@ -569,14 +996,21 @@ export default function Home() {
                       <OneAILogo />
                     </div>
                   )}
+
                   <div
-                    className={`max-w-[85%] whitespace-pre-wrap text-sm leading-7 ${
+                    className={`max-w-[85%] text-sm leading-7 ${
                       message.role === "user"
-                        ? "message-user px-5 py-3"
-                        : "flex-1 pt-1 text-white/85"
+                        ? "message-user whitespace-pre-wrap px-5 py-3"
+                        : "markdown-content min-w-0 flex-1 pt-1"
                     }`}
                   >
-                    {message.text}
+                    {message.role === "assistant" ? (
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {message.text}
+                      </ReactMarkdown>
+                    ) : (
+                      message.text
+                    )}
                   </div>
                 </div>
               ))}
@@ -584,17 +1018,19 @@ export default function Home() {
               {loading && (
                 <div className="mb-8 flex items-center gap-3 text-sm text-violet-200/75">
                   <OneAILogo />
-                  <span className="animate-pulse">OneAI is thinking...</span>
-                </div>
-              )}
-
-              {error && (
-                <div className="mb-6 rounded-xl border border-red-400/20 bg-red-400/10 p-4 text-sm text-red-200">
-                  {error}
+                  <span className="animate-pulse">
+                    OneAI is thinking...
+                  </span>
                 </div>
               )}
 
               <div ref={bottomRef} />
+            </div>
+          )}
+
+          {error && (
+            <div className="mx-auto mb-4 max-w-3xl rounded-xl border border-red-400/20 bg-red-400/10 p-4 text-sm text-red-200">
+              {error}
             </div>
           )}
         </div>
@@ -605,7 +1041,10 @@ export default function Home() {
             {files.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
                 {files.map((file) => (
-                  <span key={file} className="rounded-lg border border-white/10 bg-white/[.06] px-3 py-2 text-xs text-white/70">
+                  <span
+                    key={file}
+                    className="rounded-lg border border-white/10 bg-white/[.06] px-3 py-2 text-xs text-white/70"
+                  >
                     📎 {file}
                   </span>
                 ))}
@@ -652,17 +1091,23 @@ export default function Home() {
 
                   {menuOpen && (
                     <div className="glass-menu absolute bottom-12 left-0 z-30 w-[280px] rounded-2xl p-4">
-                      <div className="mb-3 text-sm font-semibold">Add to your chat</div>
+                      <div className="mb-3 text-sm font-semibold">
+                        Add to your chat
+                      </div>
 
                       <button
                         onClick={() => fileRef.current?.click()}
                         className="mb-4 flex w-full items-center gap-3 rounded-xl p-3 text-left transition hover:bg-white/10"
                       >
                         <span className="text-xl">📎</span>
-                        <span className="text-sm">Upload files or images</span>
+                        <span className="text-sm">
+                          Upload files or images
+                        </span>
                       </button>
 
-                      <div className="mb-2 text-xs font-semibold text-white/40">AI TOOLS</div>
+                      <div className="mb-2 text-xs font-semibold text-white/40">
+                        AI TOOLS
+                      </div>
 
                       <div className="grid grid-cols-2 gap-2">
                         {tools.map((tool) => (
@@ -670,7 +1115,9 @@ export default function Home() {
                             key={tool.name}
                             onClick={() => toggleTool(tool.name)}
                             className={`tool-option flex items-center gap-2 rounded-xl p-2.5 text-left text-xs ${
-                              selectedTools.includes(tool.name) ? "chosen" : ""
+                              selectedTools.includes(tool.name)
+                                ? "chosen"
+                                : ""
                             }`}
                           >
                             <span>{tool.icon}</span>
@@ -693,6 +1140,7 @@ export default function Home() {
                   <span className="hidden text-[10px] text-white/30 sm:block">
                     Enter to send · Shift + Enter for new line
                   </span>
+
                   <button
                     onClick={sendMessage}
                     disabled={!prompt.trim() || loading}
@@ -715,10 +1163,12 @@ export default function Home() {
               className="hidden"
               onChange={(e) => {
                 const chosen = Array.from(e.target.files || []);
+
                 setFiles((old) => [
                   ...old,
                   ...chosen.map((file) => file.name),
                 ]);
+
                 setMenuOpen(false);
                 e.target.value = "";
               }}
@@ -726,6 +1176,124 @@ export default function Home() {
           </div>
         </div>
       </section>
+
+      {/* SETTINGS MODAL */}
+      {settingsOpen && (
+        <div
+          className="modal-backdrop fixed inset-0 z-[100] flex items-center justify-center p-4"
+          onClick={() => setSettingsOpen(false)}
+        >
+          <div
+            className="modal-card w-full max-w-lg rounded-3xl p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-6 flex items-center justify-between">
+              <div>
+                <h2 className="text-2xl font-semibold">
+                  Settings
+                </h2>
+                <p className="mt-1 text-xs text-white/40">
+                  Manage your OneAI workspace
+                </p>
+              </div>
+
+              <button
+                onClick={() => setSettingsOpen(false)}
+                className="rounded-xl bg-white/5 px-3 py-2 text-white/60 hover:bg-white/10"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* ACCOUNT */}
+            <div className="mb-5 rounded-2xl border border-white/10 bg-white/[.04] p-4">
+              <div className="mb-3 flex items-center gap-3">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-violet-400 to-blue-500 text-lg font-bold">
+                  {userEmail.charAt(0).toUpperCase() || "M"}
+                </div>
+
+                <div className="min-w-0">
+                  <div className="font-semibold">
+                    My account
+                  </div>
+                  <div className="truncate text-xs text-white/40">
+                    {userEmail}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-xs text-emerald-300">
+                ● Account connected
+              </div>
+            </div>
+
+            {/* PREFERENCES */}
+            <div className="mb-5">
+              <h3 className="mb-3 text-xs font-semibold tracking-widest text-white/40">
+                PREFERENCES
+              </h3>
+
+              <div className="flex items-center justify-between rounded-xl bg-white/[.04] p-4">
+                <div>
+                  <div className="text-sm font-medium">
+                    Appearance
+                  </div>
+                  <div className="mt-1 text-xs text-white/40">
+                    OneAI Dark Theme
+                  </div>
+                </div>
+
+                <span className="rounded-lg bg-violet-400/15 px-3 py-2 text-xs text-violet-200">
+                  Dark
+                </span>
+              </div>
+            </div>
+
+            {/* HISTORY */}
+            <div className="mb-5">
+              <h3 className="mb-3 text-xs font-semibold tracking-widest text-white/40">
+                DATA & HISTORY
+              </h3>
+
+              <div className="flex items-center justify-between rounded-xl bg-white/[.04] p-4">
+                <div>
+                  <div className="text-sm font-medium">
+                    Chat history
+                  </div>
+                  <div className="mt-1 text-xs text-white/40">
+                    {chats.length} saved conversations
+                  </div>
+                </div>
+
+                <button
+                  onClick={clearHistory}
+                  className="rounded-lg border border-red-400/20 bg-red-400/10 px-3 py-2 text-xs text-red-300 hover:bg-red-400/20"
+                >
+                  Clear all
+                </button>
+              </div>
+            </div>
+
+            {/* ACCOUNT ACTIONS */}
+            <div>
+              <h3 className="mb-3 text-xs font-semibold tracking-widest text-white/40">
+                ACCOUNT
+              </h3>
+
+              <button
+                onClick={signOut}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-red-400/20 bg-red-400/10 py-3 text-sm font-medium text-red-300 transition hover:bg-red-400/20"
+              >
+                ↪ Sign out
+              </button>
+            </div>
+
+            <p className="mt-6 text-center text-[10px] text-white/25">
+              OneAI 2.0 · Your personal AI workspace
+            </p>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

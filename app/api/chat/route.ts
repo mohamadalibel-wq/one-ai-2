@@ -7,7 +7,7 @@ export async function POST(request: Request) {
 
     if (!apiKey) {
       return Response.json(
-        { error: "Gemini API-key ontbreekt. Controleer .env.local." },
+        { error: "Gemini API-key ontbreekt." },
         { status: 500 }
       );
     }
@@ -24,18 +24,28 @@ export async function POST(request: Request) {
     const ai = new GoogleGenAI({ apiKey });
 
     const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
-      contents: message,
+     model: "gemini-4-argon",
+      contents: message.trim(),
+      config: {
+        thinkingConfig: {
+          thinkingLevel: "low",
+        },
+      },
     });
 
     return Response.json({
       reply: response.text || "Gemini heeft geen antwoord gegeven.",
     });
+
   } catch (error) {
-    console.error("Gemini API error:", error);
+    console.error("GEMINI ERROR:", error);
 
     return Response.json(
-      { error: "Gemini kon momenteel niet antwoorden." },
+      {
+        error: "Gemini kon momenteel niet antwoorden.",
+        details:
+          error instanceof Error ? error.message : String(error),
+      },
       { status: 500 }
     );
   }
