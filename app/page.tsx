@@ -989,7 +989,7 @@ ${assistantText}`,
         {/* SIDEBAR FOOTER */}
         <div className="border-t border-white/[.08] pt-3">
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => router.push("/settings")}
             className="side-button flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm text-white/65"
           >
             <span>⚙</span>
