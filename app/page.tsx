@@ -6,6 +6,10 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+
+import "katex/dist/katex.min.css";
 
 type Message = {
   role: "user" | "assistant";
@@ -107,6 +111,7 @@ export default function Home() {
         setHistoryLoaded(true);
       } catch (err) {
         console.error("History loading error:", err);
+
         if (!cancelled) {
           setError("Chatgeschiedenis kon niet geladen worden.");
           setHistoryLoaded(true);
@@ -265,6 +270,45 @@ export default function Home() {
     );
   }
 
+  // AUTOMATIC AI CHAT TITLE
+  async function generateChatTitle(
+    userText: string,
+    assistantText: string
+  ): Promise<string> {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        message: `Maak een korte, duidelijke titel van maximaal 5 woorden voor dit gesprek.
+
+Gebruik dezelfde taal als de gebruiker.
+Geef uitsluitend de titel terug, zonder uitleg, aanhalingstekens of opmaak.
+
+Gebruikersbericht:
+${userText}
+
+Antwoord van OneAI:
+${assistantText}`,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error("Titel genereren is mislukt.");
+    }
+
+    const data = await response.json();
+
+    const title = String(data.reply || "")
+      .split("\n")[0]
+      .replace(/^["'“”*#\s]+|["'“”*#\s]+$/g, "")
+      .trim()
+      .slice(0, 60);
+
+    return title;
+  }
+
   // SEND MESSAGE
   async function sendMessage() {
     const userText = prompt.trim();
@@ -277,19 +321,21 @@ export default function Home() {
       (chat) => chat.id === currentId
     );
 
+    const isFirstMessage =
+      !previousChat || previousChat.messages.length === 0;
+
     const newMessages: Message[] = [
       ...(previousChat?.messages || []),
       { role: "user", text: userText },
     ];
 
-    const title =
-      previousChat?.messages.length
-        ? previousChat.title
-        : userText.slice(0, 35);
+    const initialTitle = isFirstMessage
+      ? userText.slice(0, 35)
+      : previousChat.title;
 
     const updatedChat: Chat = {
       id: currentId,
-      title,
+      title: initialTitle,
       messages: newMessages,
     };
 
@@ -337,8 +383,29 @@ export default function Home() {
         text: data.reply || "Geen antwoord ontvangen.",
       };
 
+      let finalTitle = initialTitle;
+
+      if (isFirstMessage) {
+        try {
+          const generatedTitle = await generateChatTitle(
+            userText,
+            assistantMessage.text
+          );
+
+          if (generatedTitle) {
+            finalTitle = generatedTitle;
+          }
+        } catch (titleError) {
+          console.warn(
+            "Automatic title generation failed:",
+            titleError
+          );
+        }
+      }
+
       const finalChat: Chat = {
         ...updatedChat,
+        title: finalTitle,
         messages: [...newMessages, assistantMessage],
       };
 
@@ -631,12 +698,15 @@ export default function Home() {
           border-radius: 22px;
         }
 
-        /* MARKDOWN STYLING */
+        /* MARKDOWN AND SPECIAL CHARACTERS */
+
         .markdown-content {
           color: rgba(255, 255, 255, 0.88);
           line-height: 1.8;
           overflow-wrap: anywhere;
+          word-break: normal;
           min-width: 0;
+          unicode-bidi: plaintext;
         }
 
         .markdown-content h1 {
@@ -705,6 +775,7 @@ export default function Home() {
           overflow-x: auto;
           margin: 14px 0;
           max-width: 100%;
+          white-space: pre;
         }
 
         .markdown-content code {
@@ -713,12 +784,14 @@ export default function Home() {
           padding: 2px 5px;
           border-radius: 5px;
           font-size: 0.9em;
+          overflow-wrap: anywhere;
         }
 
         .markdown-content pre code {
           background: transparent;
           padding: 0;
           color: #e9d5ff;
+          overflow-wrap: normal;
         }
 
         .markdown-content a {
@@ -749,6 +822,25 @@ export default function Home() {
         .markdown-content th {
           background: rgba(167, 139, 250, 0.12);
           color: white;
+        }
+
+        /* LATEX / KATEX */
+
+        .markdown-content .katex {
+          color: #e9d5ff;
+          font-size: 1.05em;
+        }
+
+        .markdown-content .katex-display {
+          display: block;
+          max-width: 100%;
+          overflow-x: auto;
+          overflow-y: hidden;
+          padding: 12px 0;
+        }
+
+        .markdown-content .katex-display > .katex {
+          white-space: nowrap;
         }
 
         .scrollbar::-webkit-scrollbar {
@@ -1005,7 +1097,10 @@ export default function Home() {
                     }`}
                   >
                     {message.role === "assistant" ? (
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm, remarkMath]}
+                        rehypePlugins={[rehypeKatex]}
+                      >
                         {message.text}
                       </ReactMarkdown>
                     ) : (
@@ -1040,9 +1135,9 @@ export default function Home() {
           <div className="mx-auto max-w-3xl">
             {files.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
-                {files.map((file) => (
+                {files.map((file, index) => (
                   <span
-                    key={file}
+                    key={`${file}-${index}`}
                     className="rounded-lg border border-white/10 bg-white/[.06] px-3 py-2 text-xs text-white/70"
                   >
                     📎 {file}
