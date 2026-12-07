@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -89,7 +88,7 @@ export default function Home() {
         setUserEmail(user.email || "");
 
         const { data, error: dbError } = await supabase
-          .from("chats")
+          .from("oneai_conversations")
           .select("id, title, messages")
           .eq("user_id", user.id)
           .order("updated_at", { ascending: false });
@@ -138,7 +137,7 @@ export default function Home() {
   async function saveChat(chat: Chat) {
     if (!userId) return;
 
-    const { error } = await supabase.from("chats").upsert(
+    const { error } = await supabase.from("oneai_conversations").upsert(
       {
         id: chat.id,
         user_id: userId,
@@ -150,7 +149,12 @@ export default function Home() {
     );
 
     if (error) {
-      console.error("Chat save error:", error);
+      console.error("Chat save error details:", {
+        message: error.message,
+        code: error.code,
+        details: error.details,
+        hint: error.hint,
+      });
       throw error;
     }
   }
@@ -182,7 +186,7 @@ export default function Home() {
     if (!confirmed) return;
 
     const { error } = await supabase
-      .from("chats")
+      .from("oneai_conversations")
       .delete()
       .eq("id", id);
 
@@ -234,7 +238,7 @@ export default function Home() {
     if (!confirmed || !userId) return;
 
     const { error } = await supabase
-      .from("chats")
+      .from("oneai_conversations")
       .delete()
       .eq("user_id", userId);
 
@@ -417,11 +421,16 @@ ${assistantText}`,
 
       await saveChat(finalChat);
     } catch (err) {
-      setError(
+      console.error("SEND MESSAGE ERROR:", err);
+
+      const errorMessage =
         err instanceof Error
           ? err.message
-          : "Er ging iets mis. Probeer opnieuw."
-      );
+          : typeof err === "object" && err !== null && "message" in err
+            ? String(err.message)
+            : JSON.stringify(err);
+
+      setError(errorMessage || "Onbekende fout.");
     } finally {
       setLoading(false);
       setFiles([]);

@@ -65,6 +65,7 @@ export default function SettingsPage() {
     }
 
     setSaving(true);
+    console.log("SAVE PROFILE GESTART", { userId, name });
     setMessage("");
 
     const { error } = await supabase.from("profiles").upsert(

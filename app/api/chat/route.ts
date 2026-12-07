@@ -1,17 +1,17 @@
 
 import { NextResponse } from "next/server";
 
-// ============================================
-// ONEAI CONFIGURATION
-// ============================================
+export const runtime = "nodejs";
 
 const APP_NAME = "OneAI";
-const MAX_MODELS = 15;
 const MAX_HISTORY = 20;
 const MAX_MESSAGE_LENGTH = 20000;
 
-const FIRST_MODEL = "gemini-3.5-flash-lite";
-const LAST_MODEL = "gemini-3.8-flash";
+// Gemini-modellen in volgorde van voorkeur
+const MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+];
 
 const ONEAI_INSTRUCTIONS = `
 Je bent OneAI, een zelfstandige AI-assistent.
@@ -30,6 +30,7 @@ GEDRAG:
 - Verzin geen informatie.
 - Stel vragen als informatie ontbreekt.
 - Geef praktische voorbeelden.
+- Gebruik Markdown waar dat nuttig is.
 
 PROGRAMMEREN:
 - Schrijf volledige en overzichtelijke code.
@@ -44,164 +45,26 @@ GESPREKKEN:
 - Herhaal niet onnodig informatie.
 `;
 
-// ============================================
-// TYPES
-// ============================================
-
 type ChatMessage = {
   role: "user" | "assistant";
   text: string;
 };
 
-type ModelInfo = {
-  name: string;
-  supportedGenerationMethods?: string[];
-};
-
-type ModelsResponse = {
-  models?: ModelInfo[];
-  nextPageToken?: string;
-};
-
-type GenerateResponse = {
+type GeminiResponse = {
   candidates?: {
     content?: {
       parts?: {
         text?: string;
       }[];
     };
+    finishReason?: string;
   }[];
   error?: {
     message?: string;
     status?: string;
+    code?: number;
   };
 };
-
-// ============================================
-// ERROR HELPERS
-// ============================================
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error
-    ? error.message
-    : String(error);
-}
-
-function isAuthenticationError(error: unknown): boolean {
-  return /401|403|unauthorized|permission denied|invalid api key/i.test(
-    getErrorMessage(error)
-  );
-}
-
-function cleanModelName(name: string): string {
-  return name.replace(/^models\//, "");
-}
-
-// ============================================
-// MODEL FILTER
-// ============================================
-
-function isTextModel(model: ModelInfo): boolean {
-  if (
-    !model.name ||
-    !model.supportedGenerationMethods?.includes("generateContent")
-  ) {
-    return false;
-  }
-
-  const name = model.name.toLowerCase();
-
-  const excluded = [
-    "embedding",
-    "imagen",
-    "nano-banana",
-    "image",
-    "tts",
-    "audio",
-    "live",
-    "veo",
-    "video",
-    "music",
-  ];
-
-  return !excluded.some((word) => name.includes(word));
-}
-
-// ============================================
-// AUTOMATIC MODEL DISCOVERY
-// ============================================
-
-async function getAvailableModels(
-  apiKey: string
-): Promise<string[]> {
-  const foundModels = new Set<string>();
-  let pageToken = "";
-
-  do {
-    const url = new URL(
-      "https://generativelanguage.googleapis.com/v1beta/models"
-    );
-
-    url.searchParams.set("pageSize", "100");
-
-    if (pageToken) {
-      url.searchParams.set("pageToken", pageToken);
-    }
-
-    const response = await fetch(url.toString(), {
-      headers: {
-        "x-goog-api-key": apiKey,
-      },
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Model discovery failed: ${response.status}`
-      );
-    }
-
-    const data =
-      (await response.json()) as ModelsResponse;
-
-    for (const model of data.models || []) {
-      if (isTextModel(model)) {
-        foundModels.add(cleanModelName(model.name));
-      }
-    }
-
-    pageToken = data.nextPageToken || "";
-  } while (pageToken);
-
-  const available = Array.from(foundModels);
-
-  // Eerste model: Gemini 3.5 Flash Lite.
-  // Laatste model: Gemini 3.8 Flash.
-
-  const middleModels = available
-    .filter(
-      (model) =>
-        model !== FIRST_MODEL &&
-        model !== LAST_MODEL
-    )
-    .sort((a, b) => a.localeCompare(b));
-
-  const orderedModels = [
-    ...(available.includes(FIRST_MODEL)
-      ? [FIRST_MODEL]
-      : []),
-    ...middleModels,
-    ...(available.includes(LAST_MODEL)
-      ? [LAST_MODEL]
-      : []),
-  ];
-
-  return orderedModels.slice(0, MAX_MODELS);
-}
-
-// ============================================
-// CHAT HISTORY
-// ============================================
 
 function prepareHistory(value: unknown): ChatMessage[] {
   if (!Array.isArray(value)) {
@@ -210,62 +73,40 @@ function prepareHistory(value: unknown): ChatMessage[] {
 
   return value
     .filter(
-      (item) =>
-        item &&
+      (item): item is ChatMessage =>
+        item !== null &&
+        typeof item === "object" &&
         typeof item.text === "string" &&
         (item.role === "user" ||
           item.role === "assistant")
     )
     .slice(-MAX_HISTORY)
     .map((item) => ({
-      role: item.role as "user" | "assistant",
+      role: item.role,
       text: item.text.slice(0, MAX_MESSAGE_LENGTH),
     }));
 }
 
-// ============================================
-// CONVERSATION BUILDER
-// ============================================
-
-function createConversation(
-  message: string,
-  history: ChatMessage[]
-) {
-  const contents: {
-    role: string;
-    parts: { text: string }[];
-  }[] = history.map((item) => ({
-    role: item.role === "assistant" ? "model" : "user",
-    parts: [{ text: item.text }],
-  }));
-
-  contents.push({
-    role: "user",
-    parts: [
-      {
-        text: `${ONEAI_INSTRUCTIONS}
-
-GEBRUIKERSBERICHT:
-${message}`,
-      },
-    ],
-  });
-
-  return contents;
-}
-
-// ============================================
-// GENERATE ANSWER
-// ============================================
-
 async function generateAnswer(
   apiKey: string,
   model: string,
-  contents: ReturnType<typeof createConversation>
+  message: string,
+  history: ChatMessage[]
 ): Promise<string> {
   const url =
     `https://generativelanguage.googleapis.com/v1beta/models/` +
-    `${encodeURIComponent(model)}:generateContent`;
+    `${model}:generateContent`;
+
+  const contents = [
+    ...history.map((item) => ({
+      role: item.role === "assistant" ? "model" : "user",
+      parts: [{ text: item.text }],
+    })),
+    {
+      role: "user",
+      parts: [{ text: message }],
+    },
+  ];
 
   const response = await fetch(url, {
     method: "POST",
@@ -274,22 +115,33 @@ async function generateAnswer(
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: ONEAI_INSTRUCTIONS }],
+      },
       contents,
       generationConfig: {
-        maxOutputTokens: 8192,
-        temperature: 0.7,
+        maxOutputTokens: 4096,
       },
     }),
     cache: "no-store",
   });
 
-  const data =
-    (await response.json()) as GenerateResponse;
+  const rawResponse = await response.text();
+
+  let data: GeminiResponse;
+
+  try {
+    data = JSON.parse(rawResponse) as GeminiResponse;
+  } catch {
+    throw new Error(
+      `Ongeldige API-response: HTTP ${response.status}`
+    );
+  }
 
   if (!response.ok) {
     throw new Error(
       data.error?.message ||
-        `Generation failed: ${response.status}`
+        `Gemini API-fout: HTTP ${response.status}`
     );
   }
 
@@ -299,28 +151,43 @@ async function generateAnswer(
     .trim();
 
   if (!answer) {
-    throw new Error("Empty model response.");
+    throw new Error(
+      `Gemini gaf geen tekst terug. Reden: ${
+        data.candidates?.[0]?.finishReason || "Onbekend"
+      }`
+    );
   }
 
   return answer;
 }
-
-// ============================================
-// MAIN API ROUTE
-// ============================================
 
 export async function POST(request: Request) {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
 
     if (!apiKey) {
+      console.error(`${APP_NAME}: GEMINI_API_KEY ontbreekt.`);
+
       return NextResponse.json(
-        { error: "OneAI is tijdelijk niet beschikbaar." },
+        { error: "OneAI API-configuratie ontbreekt." },
         { status: 500 }
       );
     }
 
-    const body = await request.json();
+    let body: {
+      message?: unknown;
+      history?: unknown;
+    };
+
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Ongeldig verzoek." },
+        { status: 400 }
+      );
+    }
+
     const message = body.message;
 
     if (
@@ -341,69 +208,62 @@ export async function POST(request: Request) {
     }
 
     const history = prepareHistory(body.history);
-    const models = await getAvailableModels(apiKey);
-
-    if (models.length === 0) {
-      throw new Error("No suitable text models found.");
-    }
-
-    console.log(
-      `${APP_NAME}: ${models.length} models found.`
-    );
-
-    console.log(
-      `${APP_NAME}: first model ${FIRST_MODEL}, last model ${LAST_MODEL}.`
-    );
-
-    const contents = createConversation(
-      message.trim(),
-      history
-    );
 
     let lastError: unknown = null;
 
-    for (const model of models) {
+    for (const model of MODELS) {
       try {
-        console.log(`${APP_NAME}: trying next model.`);
+        console.log(
+          `${APP_NAME}: probeert een beschikbaar model.`
+        );
 
         const reply = await generateAnswer(
           apiKey,
           model,
-          contents
+          message.trim(),
+          history
         );
 
-        return NextResponse.json({ reply });
+        console.log(
+          `${APP_NAME}: antwoord succesvol gegenereerd.`
+        );
+
+        return NextResponse.json({
+          reply,
+        });
       } catch (error) {
         lastError = error;
 
-        console.warn(
-          `${APP_NAME}: model attempt failed.`
+        console.error(
+          `${APP_NAME}: modelpoging mislukt:`,
+          error instanceof Error
+            ? error.message
+            : String(error)
         );
-
-        if (isAuthenticationError(error)) {
-          break;
-        }
       }
     }
 
     console.error(
-      `${APP_NAME}: all model attempts failed.`,
+      `${APP_NAME}: alle modelpogingen mislukt.`,
       lastError
     );
 
     return NextResponse.json(
       {
         error:
-          "OneAI is momenteel niet beschikbaar. Probeer het straks opnieuw.",
+          "OneAI kon momenteel geen antwoord genereren. Probeer het opnieuw.",
       },
       { status: 503 }
     );
   } catch (error) {
-    console.error(`${APP_NAME}: server error.`, error);
+    console.error(
+      `${APP_NAME}: serverfout:`,
+      error
+    );
 
     return NextResponse.json(
       {
-        error: "Er ging iets mis bij OneAI. Probeer het opnieuw.",
+        error: "Er ging iets mis bij OneAI.",
       },
       { status: 500 }
     );
