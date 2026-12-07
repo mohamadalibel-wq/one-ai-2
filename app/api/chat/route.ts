@@ -1,8 +1,6 @@
 
 import { NextResponse } from "next/server";
 
-export const runtime = "nodejs";
-
 const APP_NAME = "OneAI";
 const MAX_HISTORY = 20;
 const MAX_MESSAGE_LENGTH = 20000;
